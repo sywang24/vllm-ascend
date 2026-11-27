@@ -205,6 +205,12 @@ def maybe_auto_detect_quantization(vllm_config) -> None:
     Args:
         vllm_config: A ``vllm.config.VllmConfig`` instance (mutable).
     """
+    # The opt-in A5 loader expands ModelSlim weights to BF16 before the model
+    # receives them. Selecting packed-weight kernels here would decode them twice.
+    if vllm_config.load_config.load_format == "ascend_hifp4_bf16":
+        if vllm_config.model_config.quantization is not None:
+            raise ValueError("ascend_hifp4_bf16 requires BF16 compute without a quantization backend")
+        return
     model_config = vllm_config.model_config
     model = model_config.model
     revision = model_config.revision
