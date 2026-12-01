@@ -608,6 +608,14 @@ class NPUPlatform(Platform):
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        from vllm_ascend.model_loader.glm_hif4.package import uses_glm_fp4_layout
+
+        if uses_glm_fp4_layout(vllm_config):
+            from vllm_ascend.model_loader.glm_hif4.dsa_fp4_layout import align_packed_glm
+
+            align_packed_glm(vllm_config)
+            return
+
         if (
             vllm_config.model_config.use_mla
             and vllm_config.cache_config.cache_dtype in ("int8", "fp8")
@@ -1723,10 +1731,14 @@ def _setup_worker_and_scheduler(
     ascend_config,
 ) -> None:
     # Select worker class and refresh block size.
+    from vllm_ascend.model_loader.glm_hif4 import LOAD_FORMAT, WORKER_CLASS
+
     parallel_config = vllm_config.parallel_config
     if parallel_config and parallel_config.worker_cls == "auto":
         hardware_profile = get_current_hardware_profile()
-        if ascend_config.xlite_graph_config.enabled and hardware_profile.supports(
+        if vllm_config.load_config.load_format == LOAD_FORMAT:
+            parallel_config.worker_cls = WORKER_CLASS
+        elif ascend_config.xlite_graph_config.enabled and hardware_profile.supports(
             HardwareCapability.STANDARD_WORKER_PATCHES
         ):
             logger.info("openEuler Xlite enabled. See: https://atomgit.com/openeuler/GVirt/tree/master/xlite")

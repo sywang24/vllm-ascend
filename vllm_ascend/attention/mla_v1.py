@@ -214,6 +214,15 @@ class AscendMLAAttention(MLAAttention):
             dtype=dtype,
             cache_dtype_str=cache_dtype_str,
         )
+        from vllm_ascend.model_loader.glm_hif4.package import uses_glm_fp4_layout
+
+        if uses_glm_fp4_layout(vllm_config):
+            from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+            from vllm_ascend.model_loader.glm_hif4.dsa_fp4_layout import packed_dsa_spec
+
+            if isinstance(self.impl, AscendSFAImpl):
+                return packed_dsa_spec(vllm_config, values)
+
         return AscendMLAAttentionSpec(**values)
 
     def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:

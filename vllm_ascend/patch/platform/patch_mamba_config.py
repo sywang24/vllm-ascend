@@ -66,6 +66,15 @@ def verify_and_update_config(cls, vllm_config) -> None:
     Args:
         vllm_config: vLLM configuration.
     """
+    from vllm_ascend.model_loader.glm_hif4.package import uses_glm_fp4_layout
+
+    if uses_glm_fp4_layout(vllm_config):
+        from vllm_ascend.model_loader.glm_hif4.dsa_fp4_layout import align_packed_glm
+
+        MambaModelConfig.verify_and_update_config(vllm_config)
+        align_packed_glm(vllm_config)
+        return
+
     using_kv_store_with_hybrid = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and _using_kv_store(
         vllm_config
     )

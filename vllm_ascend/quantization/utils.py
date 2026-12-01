@@ -205,11 +205,18 @@ def maybe_auto_detect_quantization(vllm_config) -> None:
     Args:
         vllm_config: A ``vllm.config.VllmConfig`` instance (mutable).
     """
-    # The opt-in A5 loader expands ModelSlim weights to BF16 before the model
-    # receives them. Selecting packed-weight kernels here would decode them twice.
-    if vllm_config.load_config.load_format == "ascend_hifp4_bf16":
+    from vllm_ascend.model_loader.glm_hif4 import LOAD_FORMAT
+
+    # These explicit loaders own the weight format and use BF16 model compute.
+    load_format = vllm_config.load_config.load_format
+    if load_format in ("ascend_hifp4_bf16", LOAD_FORMAT):
         if vllm_config.model_config.quantization is not None:
-            raise ValueError("ascend_hifp4_bf16 requires BF16 compute without a quantization backend")
+            raise ValueError(f"{load_format} requires BF16 compute without a quantization backend")
+        if load_format == LOAD_FORMAT:
+            import torch
+
+            if vllm_config.model_config.dtype != torch.bfloat16:
+                raise ValueError(f"{load_format} requires --dtype bfloat16")
         return
     model_config = vllm_config.model_config
     model = model_config.model

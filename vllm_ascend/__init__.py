@@ -97,11 +97,13 @@ def register_model_loader():
     _ensure_global_patch()
 
     from .model_loader.bigtensorloader import register_bigtensor_loader
+    from .model_loader.glm_hif4 import register_glm_hif4_loader
     from .model_loader.hifp4 import register_hifp4_loader
     from .model_loader.netloader import register_netloader
     from .model_loader.rfork import register_rforkloader
 
     register_bigtensor_loader()
+    register_glm_hif4_loader()
     register_hifp4_loader()
     register_netloader()
     register_rforkloader()
