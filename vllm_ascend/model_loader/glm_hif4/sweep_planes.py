@@ -52,8 +52,13 @@ def load_planes(payload, scales, device):
         w = payload[sl].to(device)
         m = scales[sl].to(device)
         _prepare[(64,)](
-            w.view(torch.int16), m.view(torch.int32), digits[sl].view(torch.int32), encoded[sl].view(torch.int16),
-            w.numel() // 4, _LANES, compile_mode="simt_only",
+            w.view(torch.int16),
+            m.view(torch.int32),
+            digits[sl].view(torch.int32),
+            encoded[sl].view(torch.int16),
+            w.numel() // 4,
+            _LANES,
+            compile_mode="simt_only",
         )
         del w, m
     return digits, encoded
@@ -94,7 +99,14 @@ def unpack_planes(digits, scales, ids, counts, out):
     assert words % _LANES == 0 and digits.numel() == scales.numel() * 2
     assert out.dtype == torch.bfloat16 and out.numel() == ids.numel() * words * 8
     _unpack[(_GRID,)](
-        digits.view(torch.int32), scales.view(torch.int16), ids, counts, out.view(torch.int64),
-        ids.numel(), words, _LANES, enable_fp_fusion=False,
+        digits.view(torch.int32),
+        scales.view(torch.int16),
+        ids,
+        counts,
+        out.view(torch.int64),
+        ids.numel(),
+        words,
+        _LANES,
+        enable_fp_fusion=False,
     )
     return out

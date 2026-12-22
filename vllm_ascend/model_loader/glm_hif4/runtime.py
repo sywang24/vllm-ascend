@@ -500,8 +500,12 @@ def _install_expert_simulation(calibration=None):
                 raise RuntimeError(f"Unsupported resident MoE group list type {inputs.group_list_type}")
             COUNTS["resident_decoded_gmm"] += 1
             return torch_npu.npu_grouped_matmul(
-                x=[x if prepared_x else hif4_qdq(x)], weight=[packed.transpose(1, 2)], split_item=2,
-                group_list_type=1, group_type=0, group_list=counts,
+                x=[x if prepared_x else hif4_qdq(x)],
+                weight=[packed.transpose(1, 2)],
+                split_item=2,
+                group_list_type=1,
+                group_type=0,
+                group_list=counts,
             )[0]
         capture = full_decode_active()
         if not capture and not prefill_device:

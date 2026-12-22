@@ -41,8 +41,9 @@ def _biased_pair(p, encoded, PREPARED: tl.constexpr):
 
 
 @triton.jit
-def _unpack_u32(PACK, META, IDS, COUNTS, OUT, GROUPS: tl.constexpr, SIZE: tl.constexpr, TILE: tl.constexpr,
-                PREPARED: tl.constexpr):
+def _unpack_u32(
+    PACK, META, IDS, COUNTS, OUT, GROUPS: tl.constexpr, SIZE: tl.constexpr, TILE: tl.constexpr, PREPARED: tl.constexpr
+):
     tiles: tl.constexpr = SIZE // TILE
     for tile in range(tl.program_id(0), GROUPS * tiles, tl.num_programs(0)):
         group = tile // tiles
@@ -80,8 +81,17 @@ def unpack_u32(payload, scales, ids, counts, result, *, prepared=False):
     assert size % 4096 == 0 and payload.dtype == scales.dtype == torch.uint8
     assert result.dtype == torch.bfloat16 and result.numel() == ids.numel() * size * 2
     _unpack_u32[(64,)](
-        payload.view(torch.int32), scales.view(torch.int32), ids, counts, result.view(torch.int64),
-        ids.numel(), size, 4096, prepared, enable_fp_fusion=False, compile_mode="simt_only",
+        payload.view(torch.int32),
+        scales.view(torch.int32),
+        ids,
+        counts,
+        result.view(torch.int64),
+        ids.numel(),
+        size,
+        4096,
+        prepared,
+        enable_fp_fusion=False,
+        compile_mode="simt_only",
     )
     return result
 
@@ -102,8 +112,16 @@ def build_pair_table(device):
 
 @triton.jit
 def _lookup(
-    PACKED, META, TABLE, IDS, COUNTS, OUT,
-    GROUPS: tl.constexpr, BYTES: tl.constexpr, TILE: tl.constexpr, WIDTH: tl.constexpr,
+    PACKED,
+    META,
+    TABLE,
+    IDS,
+    COUNTS,
+    OUT,
+    GROUPS: tl.constexpr,
+    BYTES: tl.constexpr,
+    TILE: tl.constexpr,
+    WIDTH: tl.constexpr,
 ):
     tiles: tl.constexpr = BYTES // TILE
     for tile in range(tl.program_id(0), GROUPS * tiles, tl.num_programs(0)):
@@ -141,8 +159,17 @@ def unpack_lookup(payload, scales, ids, counts, result, table, *, width=1, tile=
     assert result.numel() == ids.numel() * nbytes * 2
     dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[width]
     _lookup[(cores,)](
-        payload.view(dtype), scales.view(torch.int32), table, ids, counts, result.view(torch.int32),
-        ids.numel(), nbytes, tile, width, compile_mode="simt_only",
+        payload.view(dtype),
+        scales.view(torch.int32),
+        table,
+        ids,
+        counts,
+        result.view(torch.int32),
+        ids.numel(),
+        nbytes,
+        tile,
+        width,
+        compile_mode="simt_only",
     )
     return result
 
@@ -173,6 +200,12 @@ def prefill_qdq(x, tables=None):
     groups = x.numel() // width
     rows = 128
     _prefill_qdq[(min(triton.cdiv(groups, rows), 64),)](
-        x, out, *(tables or (None, None)), groups, rows, width, enable_fp_fusion=False,
+        x,
+        out,
+        *(tables or (None, None)),
+        groups,
+        rows,
+        width,
+        enable_fp_fusion=False,
     )
     return out

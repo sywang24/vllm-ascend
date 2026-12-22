@@ -15,8 +15,14 @@ _LAYER = re.compile(r"model\.language_model\.layers\.(\d+)\.")
 _ATTENTION = re.compile(r"(?:^|\.)layers\.(\d+)\.self_attn(?:\.|$)")
 _MLP = ("gate_proj", "up_proj", "down_proj")
 _DSA = (
-    "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj",
-    "indexer.wq_b", "indexer.wk", "indexer.weights_proj",
+    "q_a_proj",
+    "q_b_proj",
+    "kv_a_proj_with_mqa",
+    "kv_b_proj",
+    "o_proj",
+    "indexer.wq_b",
+    "indexer.wk",
+    "indexer.weights_proj",
 )
 _W4 = "W4A4_HIFP4"
 _W8 = "W8A8_MXFP8"
@@ -120,8 +126,11 @@ def iter_non_experts(tags, tensors, counts, *, language_only):
             key = name + "_scale"
             scale = tensors[key].get_tensor(key)
             if (
-                value.dtype != torch.float8_e4m3fn or value.ndim != 2 or value.shape[1] % 32
-                or scale.dtype != torch.uint8 or scale.shape != (value.shape[0], value.shape[1] // 32)
+                value.dtype != torch.float8_e4m3fn
+                or value.ndim != 2
+                or value.shape[1] % 32
+                or scale.dtype != torch.uint8
+                or scale.shape != (value.shape[0], value.shape[1] // 32)
             ):
                 raise ValueError(f"Invalid AscendV1 MXFP8 tensor layout for {name}")
             value = decode_mxfp8_weight(value, scale).bfloat16()

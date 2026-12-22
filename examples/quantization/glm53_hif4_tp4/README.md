@@ -34,7 +34,46 @@ export PYTHONPATH="$VLLM:$VLLM_ASCEND:$MODELSLIM${PYTHONPATH:+:$PYTHONPATH}"
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 ```
 
-## Capture calibration and export weights
+## Serve a HiF4 Sweep export
+
+Use this path for an uncalibrated multimodal checkpoint. The Sweep run used
+the vLLM revision above with Ascend extensions built from
+`da6293eff49053d4b50f6dc46f8b3a81eda1e518`. Set `SOURCE` to the original BF16
+model and `SWEEP` to the msModelSlim AscendV1 export. The loader detects
+`sweep-audit.json` and checks the tensor inventory against the source model.
+Keep `quant_model_description.json`, `quant_model_weights.safetensors.index.json`
+and the weight shards together in the export directory.
+
+- Routed experts use packed HiF4 W4 weights in groups of 64. The worker
+  unpacks active weights and quantizes and dequantizes A4 inputs for BF16 GMM.
+- Shared experts and other selected text and vision projections use MXFP8
+  W8A8 in groups of 32. KDA, router gates and the LM head retain native precision.
+- Lightning Indexer applies HiF4 A4C4 quantization and dequantization.
+  It stores completed pooled keys in BF16. DSA uses BF16 queries with compact
+  FP4 KV storage and `mixed_quant_sparse_flash_mla`.
+
+Set `HCCL_SOCKET_IFNAME` to the interface on the host if needed. The command
+below keeps the vision encoder enabled. The context limit includes the prompt,
+image tokens and generated tokens. Set the output budget in each client request.
+
+```bash
+export GLM_HIF4_SOURCE_MODEL="$SOURCE" GLM_HIF4_MODEL="$SWEEP"
+export GLM_HIF4_WORK_DIR="$WORK" VLLM_USE_BREAKABLE_CUDAGRAPH=0
+export GLM_HIF4_FUSED_A4=1 GLM_HIF4_FUSED_A8=1 GLM_HIF4_FAST_PREFILL=1
+export GLM_HIF4_EXPERT_UNPACK_NK=planes GLM_HIF4_PLANES_2K=1
+export GLM_HIF4_PREFILL_GMM=1 GLM_HIF4_A4_BEFORE_DISPATCH=1 GLM_HIF4_FULL_DECODE=1
+export HCCL_USE_NET_LAYER=0 HCCL_OP_EXPANSION_MODE=CCU_SCHED
+vllm serve "$SWEEP" --host 127.0.0.1 --port 18264 --served-model-name glm53-hif4 \
+  --load-format glm_hif4_tp4 --dtype bfloat16 \
+  --tensor-parallel-size 4 --distributed-executor-backend mp \
+  --generation-config vllm --no-enable-prefix-caching --max-model-len 331776 \
+  --max-num-seqs 192 --max-num-batched-tokens 2048 --kv-cache-memory-bytes 21474836480 \
+  --limit-mm-per-prompt '{"image":7,"video":0}' \
+  --additional-config '{"enable_fused_mc2":false,"ascend_compilation_config":{"enable_npugraph_ex":false}}' \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64,128,192]}'
+```
+
+## Capture calibration and export weights for HiGPTQ
 
 Generate the DirectCast package with the
 [GLM ModelSlim recipe](https://gitcode.com/wsy24/msmodelslim/tree/glm53-flash-hif4-export/example/GLM-5.3-Flash).
@@ -55,7 +94,7 @@ Point the loader to the AscendV1 export and set `GLM_HIF4_SOURCE_MODEL` to the
 original checkpoint directory inside the container. Keep `indexer-factors.pt`
 beside `higptq-replay-audit.json` in the export directory.
 
-## Start vLLM
+## Start vLLM with HiGPTQ
 
 ```bash
 export VLLM_USE_BREAKABLE_CUDAGRAPH=0
