@@ -7,23 +7,12 @@ import os
 import re
 from collections import Counter, defaultdict
 from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 import torch_npu
-from msmodelslim.core.dtype_ops.hifp4_ops import _hif4_parts, hif4_unpack
-from msmodelslim.core.dtype_ops.mxfp4_ops import Mxfp4
-from msmodelslim.core.dtype_ops.mxfp8_ops import Mxfp8
-from msmodelslim.model.glm_5_next.hif4.artifacts import INDEX, is_native_kda, native_kda_layers
-from msmodelslim.model.glm_5_next.hif4.mxfp8_weights import (
-    EXPERT,
-    decode_weight,
-    is_projection,
-    load_manifest,
-    source_groups,
-)
-from msmodelslim.model.glm_5_next.hif4.published_source import read_rows
 from safetensors import safe_open
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 
@@ -31,9 +20,22 @@ from vllm_ascend.worker.worker import NPUWorker
 
 from .graph import full_decode_active
 from .package import apply_package_environment, resolve_package
+from .sweep import (
+    EXPERT,
+    INDEX,
+    SweepIndexer,
+    build_sweep_mxfp8_tables,
+    dynamic_hif4,
+    dynamic_mxfp8,
+    is_native_kda,
+    native_kda_layers,
+    scale_bytes,
+)
 
 COUNTS = Counter()
 MXFP8_ACTIVATION_TABLES = None
+SWEEP_PROFILE = False
+FUSED_PREFILL = False
 
 
 def use_final_profile():
@@ -41,6 +43,19 @@ def use_final_profile():
 
 
 def hif4_qdq(x):
+    # On 950DT the fused reductions win on small A4 inputs but lose to
+    # batched torch reductions at 2048x4096. Limit fusion to 1M elements.
+    if (
+        FUSED_PREFILL
+        and x.dtype == torch.bfloat16
+        and x.shape[-1] % 64 == 0
+        and x.numel() <= 1024**2
+        and not full_decode_active()
+    ):
+        from .sweep_fast import prefill_qdq
+
+        COUNTS["fused_prefill_a4"] += 1
+        return prefill_qdq(x)
     if (
         os.environ.get("GLM_HIF4_FUSED_A4") == "1"
         and x.dtype == torch.bfloat16
@@ -56,12 +71,12 @@ def hif4_qdq(x):
     width = x.shape[-1]
     pad = (-width) % 64
     padded = F.pad(x, (0, pad)) if pad else x
-    base, big8, big4, magnitude, sign = _hif4_parts(padded)
-    value = magnitude * 0.25 * (1 - 2 * sign.float()) * (1 + big8.float()) * (1 + big4.float()) * base
-    return value.reshape(padded.shape)[..., :width].to(x.dtype)
+    return dynamic_hif4(padded)[..., :width]
 
 
 def mxfp4_qdq(x):
+    from msmodelslim.core.dtype_ops.mxfp4_ops import Mxfp4
+
     if not x.numel():
         return x
     q, scales = Mxfp4.quantize_dynamic_sym(x.float(), ste_clamp=False)
@@ -69,6 +84,11 @@ def mxfp4_qdq(x):
 
 
 def mxfp8_qdq(x):
+    if FUSED_PREFILL and x.dtype == torch.bfloat16 and x.shape[-1] % 32 == 0 and not full_decode_active():
+        from .sweep_fast import prefill_qdq
+
+        COUNTS["fused_prefill_a8"] += 1
+        return prefill_qdq(x, MXFP8_ACTIVATION_TABLES)
     if (
         MXFP8_ACTIVATION_TABLES is not None
         and x.dtype == torch.bfloat16
@@ -80,6 +100,10 @@ def mxfp8_qdq(x):
         return activation_qdq(x, mxfp8_tables=MXFP8_ACTIVATION_TABLES)
     if not x.numel():
         return x
+    if SWEEP_PROFILE:
+        return dynamic_mxfp8(x)
+    from msmodelslim.core.dtype_ops.mxfp8_ops import Mxfp8
+
     # Inference only needs clamp's forward operation, which accepts scalar
     # limits without creating host tensors during ACL graph capture.
     q, scales = Mxfp8.quantize_dynamic_sym(x.float(), fmt="e4m3", ste_clamp=False)
@@ -87,6 +111,9 @@ def mxfp8_qdq(x):
 
 
 def unpack_hif4(payload, metadata, dtype=torch.bfloat16):
+    # Only the non-coalesced legacy diagnostic path uses the old codec.
+    from msmodelslim.core.dtype_ops.hifp4_ops import hif4_unpack
+
     return hif4_unpack(payload, metadata).to(dtype)
 
 
@@ -94,7 +121,37 @@ def _host_list(value):
     return value.detach().cpu().reshape(-1).tolist() if torch.is_tensor(value) else list(value)
 
 
-def _load_experts(model, device, layer_stop, root, ascendv1=None):
+def _stage_expert_tensors(layer, payload, scales, slot, device, resident, layout):
+    """Stage one rank-local projection, always using exported W4 as the source."""
+    if layout == "planes" and not resident:
+        from .sweep_planes import load_planes
+
+        packed, metadata = load_planes(payload, scales, device)
+        COUNTS["planes_loaded_projections"] += 1
+    else:
+        packed = payload.to(device)
+        metadata = scales.to(device)
+    if resident:
+        from .sweep_fast import unpack_u32
+
+        e, n, k2 = packed.shape
+        ids = torch.arange(e, dtype=torch.int32, device=device)
+        counts = torch.ones(e, dtype=torch.int64, device=device)
+        decoded = torch.empty((e, n, 2 * k2), dtype=torch.bfloat16, device=device)
+        unpack_u32(packed, metadata, ids, counts, decoded)
+        packed, metadata = decoded, None
+        COUNTS["resident_decoded_bytes"] += decoded.numel() * decoded.element_size()
+    elif layout == "raw_f":
+        from .sweep_fast import recode_digits_
+
+        recode_digits_(packed)
+    if not resident:
+        COUNTS["packed_expert_bytes"] += packed.numel() + metadata.numel()
+    setattr(layer, slot + "_weight", torch.nn.Parameter(packed, requires_grad=False))
+    layer.register_buffer("_hif_" + slot + "_scales", metadata, persistent=False)
+
+
+def _load_experts(model, device, layer_stop, root, ascendv1=None, *, sweep=False):
     from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 
     rank = get_tensor_model_parallel_rank()
@@ -108,6 +165,10 @@ def _load_experts(model, device, layer_stop, root, ascendv1=None):
             assert layer_id not in layers
             layers[layer_id] = module
     assert set(layers) == set(range(3, layer_stop))
+    resident_layers = int(os.environ.get("GLM_HIF4_RESIDENT_LAYERS", "0")) if sweep else 0
+    if not 0 <= resident_layers <= len(layers):
+        raise ValueError(f"Invalid count of resident HiF4 layers {resident_layers}")
+    layout = os.environ.get("GLM_HIF4_EXPERT_UNPACK_NK") if sweep else None
 
     legacy_higptq = False
     if ascendv1 is None:
@@ -178,6 +239,8 @@ def _load_experts(model, device, layer_stop, root, ascendv1=None):
                     rows_expected, cols_expected = (
                         (hidden, full_intermediate) if projection == "down" else (full_intermediate, hidden)
                     )
+                    if sweep:
+                        scales = scale_bytes(scales, rows_expected, cols_expected)
                     if (
                         packed.dtype != torch.uint8
                         or scales.dtype != torch.uint8
@@ -195,13 +258,15 @@ def _load_experts(model, device, layer_stop, root, ascendv1=None):
                         s13[expert, destination].copy_(scales[rows, :, :])
                     loaded.add((expert, projection))
         assert len(loaded) == experts * 3
-        layer.w13_weight = torch.nn.Parameter(w13.to(device), requires_grad=False)
-        layer.w2_weight = torch.nn.Parameter(w2.to(device), requires_grad=False)
-        layer.register_buffer("_hif_w13_scales", s13.to(device), persistent=False)
-        layer.register_buffer("_hif_w2_scales", s2.to(device), persistent=False)
-        COUNTS["packed_expert_bytes"] += sum(t.numel() for t in (w13, s13, w2, s2))
+        resident = layer_id < 3 + resident_layers
+        _stage_expert_tensors(layer, w13, s13, "w13", device, resident, layout)
+        _stage_expert_tensors(layer, w2, s2, "w2", device, resident, layout)
+        if resident:
+            COUNTS["resident_decoded_layers"] += 1
         COUNTS["packed_expert_matrices"] += len(loaded)
-        if legacy_higptq or ascendv1 is not None:
+        if sweep:
+            COUNTS["sweep_expert_matrices"] += len(loaded)
+        elif legacy_higptq or ascendv1 is not None:
             COUNTS["higptq_expert_matrices"] += len(loaded)
         if (layer_id - 3) % 7 == 0 or layer_id == 44:
             print(f"GLM HiF4 TP rank {rank} loaded packed experts through layer {layer_id}", flush=True)
@@ -230,6 +295,28 @@ def iter_weights(model_config, model):
     if artifacts.source_hash is not None and artifacts.source_hash != index_hash:
         raise ValueError("The original GLM checkpoint fingerprint differs from the export package")
     native_layers = native_kda_layers(model_config.hf_text_config.layer_types)
+    if artifacts.stage == "hif4_sweep":
+        from vllm_ascend.model_loader.hifp4.loader import open_ascendv1_checkpoint
+
+        from .sweep import iter_non_experts, validate_checkpoint
+
+        device = torch.device("npu", torch.npu.current_device())
+        with open_ascendv1_checkpoint(artifacts.ascendv1) as (tags, tensors):
+            validate_checkpoint(artifacts.ascendv1, tags, tensors, index, layer_stop, native_layers)
+            _load_experts(model, device, layer_stop, artifacts.experts, ascendv1=tensors, sweep=True)
+            mm = getattr(model_config, "multimodal_config", None)
+            language_only = getattr(mm, "language_model_only", False)
+            yield from iter_non_experts(tags, tensors, COUNTS, language_only=language_only)
+        return
+
+    from msmodelslim.model.glm_5_next.hif4.mxfp8_weights import (
+        decode_weight,
+        is_projection,
+        load_manifest,
+        source_groups,
+    )
+    from msmodelslim.model.glm_5_next.hif4.published_source import read_rows
+
     if artifacts.ascendv1 is not None:
         from vllm_ascend.model_loader.hifp4.loader import (
             open_ascendv1_checkpoint,
@@ -360,14 +447,64 @@ def _install_expert_simulation(calibration=None):
 
     method = AscendUnquantizedFusedMoEMethod
     create_original = UnquantizedFusedMoEMethod.create_weights
+    apply_original = method.apply
     fused = os.environ.get("GLM_HIF4_FAST_EXPERTS") == "1"
     coalesced = use_final_profile()
     expert_layout = os.environ.get("GLM_HIF4_EXPERT_UNPACK_NK")
-    unpack_nk = expert_layout in ("1", "simt")
+    unpack_nk = expert_layout in ("1", "simt", "u32", "raw_f", "planes", "lut")
+    if expert_layout == "u32":
+        COUNTS["expert_unpack_u32"] = 1
+    if expert_layout in ("raw_f", "planes"):
+        if not SWEEP_PROFILE:
+            raise ValueError(f"{expert_layout} requires Sweep profile")
+        COUNTS[f"expert_unpack_{expert_layout}"] = 1
+    if expert_layout == "lut":
+        from .sweep_fast import build_pair_table, unpack_lookup
+
+        lut_width = int(os.environ.get("GLM_HIF4_LUT_WIDTH", "1"))
+        lut_tile = int(os.environ.get("GLM_HIF4_LUT_TILE", "2048"))
+        lut_cores = int(os.environ.get("GLM_HIF4_LUT_CORES", "64"))
+        lookup = build_pair_table(torch.device("npu", torch.npu.current_device()))
+        COUNTS["expert_lut_width"] = lut_width
+    pre_dispatch = SWEEP_PROFILE and os.environ.get("GLM_HIF4_A4_BEFORE_DISPATCH") == "1"
+    prepared_layer = ContextVar("glm_hif4_a4_layer", default=None)
+    prefill_device = SWEEP_PROFILE and (
+        os.environ.get("GLM_HIF4_PREFILL_GMM") == "1" or expert_layout in ("raw_f", "planes") or pre_dispatch
+    )
     scratch = {}
 
-    def grouped(inputs, x, packed, scales):
-        if not full_decode_active():
+    def apply(self, layer, x, *args, **kwargs):
+        # Router logits have already been computed. With router weighting on
+        # output, unquantized dispatch only permutes and duplicates rows. A4
+        # groups never cross row boundaries, so do each row's QDQ just once.
+        if layer.apply_router_weight_on_input or x.shape[-1] % 64:
+            return apply_original(self, layer, x, *args, **kwargs)
+        qx = hif4_qdq(x)
+        token = prepared_layer.set(layer)
+        try:
+            return apply_original(self, layer, qx, *args, **kwargs)
+        finally:
+            prepared_layer.reset(token)
+
+    def grouped(inputs, x, packed, scales, *, prepared_x=False):
+        if scales is None:
+            # All 288 experts remain in dispatch order, including empty groups.
+            # The cached numerics come only from the packed HiF4 checkpoint.
+            assert packed.dtype == torch.bfloat16 and SWEEP_PROFILE
+            if not x.shape[0]:
+                return x.new_empty((0, packed.size(1)))
+            counts = inputs.group_list
+            if inputs.group_list_type == 0:
+                counts = torch.cat((counts[:1], counts[1:] - counts[:-1]))
+            elif inputs.group_list_type != 1:
+                raise RuntimeError(f"Unsupported resident MoE group list type {inputs.group_list_type}")
+            COUNTS["resident_decoded_gmm"] += 1
+            return torch_npu.npu_grouped_matmul(
+                x=[x if prepared_x else hif4_qdq(x)], weight=[packed.transpose(1, 2)], split_item=2,
+                group_list_type=1, group_type=0, group_list=counts,
+            )[0]
+        capture = full_decode_active()
+        if not capture and not prefill_device:
             return _grouped_matmul(inputs, x, packed, scales, fused=fused, coalesced=coalesced)
         from .fast_ops import unpack_experts_coalesced
 
@@ -380,13 +517,31 @@ def _install_expert_simulation(calibration=None):
             counts = torch.cat((counts[:1], counts[1:] - counts[:-1]))
         elif inputs.group_list_type != 1:
             raise RuntimeError(f"Unsupported decode MoE group list type {inputs.group_list_type}")
-        # Sort expert numbers, pushing empty groups to the end while preserving
-        # the dispatcher order of all routed rows.
         ids = torch.arange(experts, device=x.device, dtype=torch.int32)
-        ids = (ids + (counts <= 0).to(torch.int32) * experts).sort().indices[:capacity]
-        counts = counts.index_select(0, ids)
+        if not capture:
+            # Retain zero groups in dispatch order. One fixed-capacity kernel
+            # per weight shape avoids specializing on variable prefill lengths.
+            capacity = experts
+            COUNTS["device_prefill_gmm"] += 1
+        else:
+            # Keep only active groups in the graph's bounded workspace.
+            ids = (ids + (counts <= 0).to(torch.int32) * experts).sort().indices[:capacity]
+            counts = counts.index_select(0, ids)
         weight = scratch[outputs, half_width][:capacity]
-        if expert_layout == "simt":
+        if expert_layout == "lut":
+            unpack_lookup(packed, scales, ids, counts, weight, lookup, width=lut_width, tile=lut_tile, cores=lut_cores)
+            weight = weight.transpose(1, 2)
+        elif expert_layout == "planes":
+            from .sweep_planes import unpack_planes
+
+            unpack_planes(packed, scales, ids, counts, weight)
+            weight = weight.transpose(1, 2)
+        elif expert_layout in ("u32", "raw_f"):
+            from .sweep_fast import unpack_u32
+
+            unpack_u32(packed, scales, ids, counts, weight, prepared=expert_layout == "raw_f")
+            weight = weight.transpose(1, 2)
+        elif expert_layout == "simt":
             from .fast_ops import unpack_experts_byte_pairs
 
             unpack_experts_byte_pairs(packed, scales, ids, counts, weight, tile=2048, mode="simt_only")
@@ -398,7 +553,7 @@ def _install_expert_simulation(calibration=None):
         else:
             unpack_experts_coalesced(packed, scales, ids, counts, weight, rows=32, columns=512)
         return torch_npu.npu_grouped_matmul(
-            x=[hif4_qdq(x)],
+            x=[x if prepared_x else hif4_qdq(x)],
             weight=[weight],
             split_item=2,
             group_list_type=1,
@@ -413,20 +568,24 @@ def _install_expert_simulation(calibration=None):
             return create_original(self, layer, *args, **kwargs)
 
     def process(self, layer):
-        assert layer.w13_weight.dtype == layer.w2_weight.dtype == torch.uint8
         assert layer.w13_weight.device.type == layer.w2_weight.device.type == "npu"
-        if os.environ.get("GLM_HIF4_FULL_DECODE") == "1":
+        if layer._hif_w13_scales is None:
+            assert SWEEP_PROFILE and layer._hif_w2_scales is None
+            assert layer.w13_weight.dtype == layer.w2_weight.dtype == torch.bfloat16
+            return
+        assert layer.w13_weight.dtype == layer.w2_weight.dtype == torch.uint8
+        if os.environ.get("GLM_HIF4_FULL_DECODE") == "1" or prefill_device:
             from vllm.config import get_current_vllm_config
 
             config = get_current_vllm_config()
-            max_requests = max(config.compilation_config.decode_cudagraph_capture_request_sizes)
+            max_requests = max(config.compilation_config.decode_cudagraph_capture_request_sizes or [1])
             top_k = config.model_config.hf_text_config.num_experts_per_tok
             for packed in (layer.w13_weight, layer.w2_weight):
                 experts, outputs, half_width = packed.shape
                 if (outputs, half_width) not in scratch:
                     matrix_shape = (outputs, half_width * 2) if unpack_nk else (half_width * 2, outputs)
                     scratch[outputs, half_width] = torch.empty(
-                        (min(max_requests * top_k, experts), *matrix_shape),
+                        (experts if prefill_device else min(max_requests * top_k, experts), *matrix_shape),
                         device=packed.device,
                         dtype=config.model_config.dtype,
                     )
@@ -436,7 +595,10 @@ def _install_expert_simulation(calibration=None):
         COUNTS["hif4_gmm1"] += 1
         if calibration is not None:
             calibration.observe(inputs, inputs.hidden_states, "gate_up")
-        return grouped(inputs, inputs.hidden_states, layer.w13_weight, layer._hif_w13_scales)
+        prepared_x = pre_dispatch and prepared_layer.get() is layer
+        if prepared_x:
+            COUNTS["routed_a4_before_dispatch"] += 1
+        return grouped(inputs, inputs.hidden_states, layer.w13_weight, layer._hif_w13_scales, prepared_x=prepared_x)
 
     def gmm2(self, inputs, x, act_out_scale):
         layer = inputs.layer
@@ -449,6 +611,8 @@ def _install_expert_simulation(calibration=None):
     # its execution method on the completed routed-expert module.
     UnquantizedFusedMoEMethod.create_weights = create
     method.process_weights_after_loading = process
+    if pre_dispatch:
+        method.apply = apply
     method.apply_gmm1 = gmm1
     method.apply_gmm2 = gmm2
 
@@ -471,12 +635,14 @@ def _install_linears(native_layers):
 
         def apply(self, layer, x, bias=None, _apply=apply_original):
             prefix = getattr(layer, "prefix", "")
-            if keep_router_head and (isinstance(layer, GateLinear) or prefix.endswith("lm_head")):
+            if keep_router_head and (isinstance(layer, GateLinear) or prefix.endswith(("lm_head", ".mlp.gate"))):
                 return _apply(self, layer, x, bias)
             if is_native_kda(prefix, native_layers):
                 COUNTS["native_kda_projection_calls"] += 1
                 return _apply(self, layer, x, bias)
             COUNTS["mxfp8_linear_activations"] += 1
+            if prefix.startswith("visual.") or ".visual." in prefix:
+                COUNTS["mxfp8_visual_activations"] += 1
             if isinstance(layer, GateLinear):
                 COUNTS["mxfp8_router_activations"] += 1
             return _apply(self, layer, mxfp8_qdq(x), bias)
@@ -744,6 +910,19 @@ def _install_caches(indexer=None):
     Glm5NextKPoolIndexerBackend._init_cann_ops = init
 
 
+class GlmBf16ProfileWorker(NPUWorker):
+    """Count graph replays for the non-quantized four-layer timing control."""
+
+    def load_model(self):
+        from .graph import install_full_decode_counters
+
+        install_full_decode_counters(COUNTS)
+        super().load_model()
+
+    def glm_hif4_coverage(self):
+        return {"rank": self.rank, "peak_hbm_bytes": torch.npu.max_memory_allocated(), **COUNTS}
+
+
 class GlmHiF4Worker(NPUWorker):
     indexer_calibration = None
     expert_calibration = None
@@ -753,21 +932,40 @@ class GlmHiF4Worker(NPUWorker):
 
         from vllm_ascend.ascend_config import get_ascend_config
 
-        global MXFP8_ACTIVATION_TABLES
+        global MXFP8_ACTIVATION_TABLES, SWEEP_PROFILE, FUSED_PREFILL
 
-        apply_package_environment(resolve_package(self.vllm_config.model_config.model, require_artifacts=True))
+        artifacts = resolve_package(self.vllm_config.model_config.model, require_artifacts=True)
+        apply_package_environment(artifacts)
+        SWEEP_PROFILE = artifacts.stage == "hif4_sweep"
+        FUSED_PREFILL = SWEEP_PROFILE and os.environ.get("GLM_HIF4_FAST_PREFILL") == "1"
         if self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
             os.environ["GLM_HIF4_FULL_DECODE"] = "1"
         if get_ascend_config().enable_fused_mc2:
             raise ValueError("GLM HiF4 requires enable_fused_mc2=False")
-        if os.environ.get("GLM_HIF4_FUSED_A8") == "1" and os.environ.get("GLM_HIF4_FULL_DECODE") == "1":
-            from .fast_ops import build_mxfp8_activation_tables
+        if FUSED_PREFILL or (
+            os.environ.get("GLM_HIF4_FUSED_A8") == "1" and os.environ.get("GLM_HIF4_FULL_DECODE") == "1"
+        ):
+            device = torch.device("npu", torch.npu.current_device())
+            if SWEEP_PROFILE:
+                MXFP8_ACTIVATION_TABLES = build_sweep_mxfp8_tables(device)
+            else:
+                from .fast_ops import build_mxfp8_activation_tables
 
-            MXFP8_ACTIVATION_TABLES = build_mxfp8_activation_tables(torch.device("npu", torch.npu.current_device()))
+                MXFP8_ACTIVATION_TABLES = build_mxfp8_activation_tables(device)
         _install_expert_simulation(self.expert_calibration)
         indexer = None
         native_layers = native_kda_layers(self.vllm_config.model_config.hf_text_config.layer_types)
-        if use_final_profile():
+        if SWEEP_PROFILE:
+            if self.expert_calibration is not None or self.indexer_calibration is not None:
+                raise ValueError("Sweep is calibration-free")
+            if self.vllm_config.speculative_config is not None:
+                raise ValueError("Sweep requires speculative decoding disabled")
+            indexer = SweepIndexer(hif4_qdq, mxfp8_qdq, COUNTS)
+            COUNTS["sweep_profile"] = 1
+            COUNTS["indexer_cache_storage_bf16"] = 1
+            COUNTS["mxfp8_compute_qdq"] = 1
+            COUNTS["hif4_compute_qdq"] = 1
+        elif use_final_profile():
             from .indexer_higptq import IndexerQDQ
 
             factors = os.environ.get("GLM_HIF4_INDEXER_FACTORS")
@@ -786,4 +984,4 @@ class GlmHiF4Worker(NPUWorker):
         print(f"GLM HiF4 rank {self.rank} setup {dict(COUNTS)}", flush=True)
 
     def glm_hif4_coverage(self):
-        return {"rank": self.rank, **COUNTS}
+        return {"rank": self.rank, "peak_hbm_bytes": torch.npu.max_memory_allocated(), **COUNTS}

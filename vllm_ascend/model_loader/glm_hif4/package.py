@@ -12,6 +12,7 @@ from . import LOAD_FORMAT
 WORK = Path(os.environ.get("GLM_HIF4_WORK_DIR", Path.cwd()))
 _MANIFEST = "glm_hif4_manifest.json"
 _HIGPTQ_AUDIT = "higptq-replay-audit.json"
+_SWEEP_AUDIT = "sweep-audit.json"
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,23 @@ def resolve_package(model, *, require_artifacts=False):
     root = Path(model).resolve()
     manifest_path = root / _MANIFEST
     audit_path = root / _HIGPTQ_AUDIT
-    if audit_path.is_file():
+    if (root / _SWEEP_AUDIT).is_file():
+        if audit_path.is_file() or manifest_path.is_file():
+            raise ValueError(f"Ambiguous Sweep / legacy checkpoint in {root}")
+        audit = json.loads((root / _SWEEP_AUDIT).read_bytes())
+        if audit.get("method") != "hif4_sweep" or audit.get("fallbacks") != 0:
+            raise ValueError(f"Expected a completed hif4_sweep export in {root}")
+        source = Path(os.environ.get("GLM_HIF4_SOURCE_MODEL", root))
+        result = Artifacts(
+            source,
+            root,
+            root,
+            None,
+            "hif4_sweep",
+            audit["source_index_sha256"],
+            ascendv1=root,
+        )
+    elif audit_path.is_file():
         audit = json.loads(audit_path.read_bytes())
         source = Path(os.environ.get("GLM_HIF4_SOURCE_MODEL", root))
         factors = Path(os.environ.get("GLM_HIF4_INDEXER_FACTORS", root / "indexer-factors.pt"))
@@ -75,6 +92,8 @@ def resolve_package(model, *, require_artifacts=False):
             paths.extend((result.experts / "manifest.json", result.mxfp8 / "manifest.json"))
         else:
             paths.append(root / "quant_model_description.json")
+            if result.stage == "hif4_sweep":
+                paths.append(root / "quant_model_weights.safetensors.index.json")
         if result.factors is not None:
             paths.append(result.factors)
         for path in paths:
@@ -87,6 +106,7 @@ def use_compact_dsa(model):
     root = Path(model)
     return (
         (root / _MANIFEST).is_file()
+        or (root / _SWEEP_AUDIT).is_file()
         or (root / _HIGPTQ_AUDIT).is_file()
         or os.environ.get("GLM_HIF4_NATIVE_DSA_FP4") == "compact"
     )
