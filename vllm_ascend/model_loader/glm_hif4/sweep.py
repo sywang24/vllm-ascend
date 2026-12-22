@@ -5,11 +5,13 @@ The block size is a property of each scheme. Mixed checkpoints can have a
 single top-level group_size equal to the last scheme visited by the saver.
 """
 
-import hashlib
 import json
-import re
 
-INDEX = "model.safetensors.index.json"
+import regex as re
+
+from .package import DENSE_LAYERS, EXPERTS_PER_LAYER, NUM_LAYERS
+
+_VISION_BLOCKS = 24
 EXPERT = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.weight")
 _LAYER = re.compile(r"model\.language_model\.layers\.(\d+)\.")
 _ATTENTION = re.compile(r"(?:^|\.)layers\.(\d+)\.self_attn(?:\.|$)")
@@ -29,7 +31,7 @@ _W8 = "W8A8_MXFP8"
 
 
 def native_kda_layers(layer_types):
-    return frozenset(i for i, kind in enumerate(layer_types) if kind == "linear_attention")
+    return frozenset(i for i, kind in enumerate(layer_types[:NUM_LAYERS]) if kind == "linear_attention")
 
 
 def is_native_kda(name, layers):
@@ -37,16 +39,14 @@ def is_native_kda(name, layers):
     return match is not None and int(match[1]) in layers
 
 
-def expected_recipe(source, layer_stop, native_layers):
+def expected_recipe(source, native_layers):
     """Build the policy from original checkpoint keys, independent of the exporter."""
-    if layer_stop not in (4, 45):
-        raise ValueError("Expected GLM diagnostic (4) or full model (45)")
-    if {i for i in native_layers if i < layer_stop} != {i for i in range(layer_stop) if i % 4 != 3}:
+    if native_layers != {i for i in range(NUM_LAYERS) if i % 4 != 3}:
         raise ValueError("Unexpected GLM KDA / DSA layout")
     expected = {}
     for name in source:
         match = _LAYER.match(name)
-        if not match or int(match[1]) < layer_stop:
+        if not match or int(match[1]) < NUM_LAYERS:
             expected[name] = "FLOAT"
 
     def require(name, tag):
@@ -57,12 +57,12 @@ def expected_recipe(source, layer_stop, native_layers):
             expected[name + "_scale"] = tag
 
     require("lm_head.weight", "FLOAT")
-    for i in range(layer_stop):
+    for i in range(NUM_LAYERS):
         prefix = f"model.language_model.layers.{i}"
         mlp = f"{prefix}.mlp"
-        if i >= 3:
+        if i >= DENSE_LAYERS:
             require(mlp + ".gate.weight", "FLOAT")
-            for expert in range(288):
+            for expert in range(EXPERTS_PER_LAYER):
                 for part in _MLP:
                     require(f"{mlp}.experts.{expert}.{part}.weight", _W4)
             mlp += ".shared_experts"
@@ -74,7 +74,7 @@ def expected_recipe(source, layer_stop, native_layers):
             require(f"{prefix}.self_attn.indexer.index_kpool_compress_gate", _W8)
 
     blocks = {int(m[1]) for k in source if (m := re.match(r"model\.visual\.blocks\.(\d+)\.", k))}
-    if not blocks or blocks != set(range(len(blocks))):
+    if blocks != set(range(_VISION_BLOCKS)):
         raise ValueError("GLM Sweep requires a complete visual encoder")
     for i in blocks:
         for part in ("attn.qkv", "attn.proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
@@ -84,19 +84,9 @@ def expected_recipe(source, layer_stop, native_layers):
     return expected
 
 
-def validate_checkpoint(root, tags, tensors, source, layer_stop, native_layers):
-    audit = json.loads((root / "sweep-audit.json").read_bytes())
-    description = (root / "quant_model_description.json").read_bytes()
-    if (
-        audit.get("method") != "hif4_sweep"
-        or audit.get("through") != layer_stop - 1
-        or audit.get("projections") != (layer_stop - 3) * 288 * 3
-        or audit.get("fallbacks") != 0
-        or audit.get("description_sha256") != hashlib.sha256(description).hexdigest()
-    ):
-        raise ValueError(f"Incomplete or mismatched Sweep export in {root}")
+def validate_checkpoint(root, tags, tensors, source, native_layers):
     weight_map = json.loads((root / "quant_model_weights.safetensors.index.json").read_bytes())["weight_map"]
-    expected = expected_recipe(source, layer_stop, native_layers)
+    expected = expected_recipe(source, native_layers)
     for label, found in (("safetensors", tensors), ("index", weight_map)):
         if expected.keys() != found.keys():
             missing = min(expected.keys() - found.keys(), default=None)
@@ -107,7 +97,7 @@ def validate_checkpoint(root, tags, tensors, source, layer_stop, native_layers):
             raise ValueError(f"Expected {tag} for {name}, received {tags.get(name)}")
 
 
-def iter_non_experts(tags, tensors, counts, *, language_only):
+def iter_non_experts(tags, tensors, counts):
     """Load visual blocks and text weights with their original HF names."""
     import torch
 
@@ -117,9 +107,6 @@ def iter_non_experts(tags, tensors, counts, *, language_only):
         if name.endswith("_scale") and tags[name] in (_W4, _W8):
             continue
         if EXPERT.fullmatch(name):
-            continue
-        visual = name.startswith("model.visual.")
-        if visual and language_only:
             continue
         value = tensors[name].get_tensor(name)
         if tags[name] == _W8:
@@ -134,9 +121,8 @@ def iter_non_experts(tags, tensors, counts, *, language_only):
             ):
                 raise ValueError(f"Invalid AscendV1 MXFP8 tensor layout for {name}")
             value = decode_mxfp8_weight(value, scale).bfloat16()
-            counts["mxfp8_offline_weight_matrices"] += 1
             counts["mxfp8_weight_matrices"] += 1
-            if visual:
+            if name.startswith("model.visual."):
                 counts["mxfp8_visual_weight_matrices"] += 1
             if name.endswith(".index_kpool_compress_gate"):
                 counts["mxfp8_keypool_gate_weight_matrices"] += 1
@@ -215,12 +201,11 @@ def build_sweep_mxfp8_tables(device):
 class SweepIndexer:
     """Keep native KeyPool and FP32 unfinished tails. QDQ Q and completed K only."""
 
-    def __init__(self, hif4_qdq, mxfp8_qdq, counts):
+    def __init__(self, hif4_qdq, mxfp8_qdq):
         self.qdq = hif4_qdq
         self.mxfp8 = mxfp8_qdq
-        self.counts = counts
 
-    def bind(self, backend, *_):
+    def bind(self, backend):
         import torch
 
         forward_cann = backend._forward_cann
@@ -229,16 +214,13 @@ class SweepIndexer:
         def pool(hidden, *args, **kwargs):
             # CANN consumes the decoded wk and compression gate. Simulate the
             # dynamic MXFP8 input once, before the two fused linear projections.
-            self.counts["mxfp8_keypool_activations"] += 1
             pooled = key_pool(self.mxfp8(hidden), *args, **kwargs)
-            self.counts["indexer_c4_pool_rows"] += pooled.numel() // backend.head_dim
             return self.qdq(pooled)
 
         def forward(hidden, query, weights, cache, tail, *args, **kwargs):
             if cache.dtype != torch.bfloat16 or tail.dtype != torch.float32:
                 raise TypeError("Sweep requires BF16 storage for HiF4-QDQ K, FP32 for the unfinished pool")
             if query is not None:
-                self.counts["indexer_a4_queries"] += query.shape[0]
                 query = self.qdq(query)
             return forward_cann(hidden, query, weights, cache, tail, *args, **kwargs)
 

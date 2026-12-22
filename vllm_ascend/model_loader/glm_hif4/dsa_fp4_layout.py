@@ -5,14 +5,13 @@ import math
 from dataclasses import dataclass
 
 import torch
-from vllm.logger import init_logger
+from vllm.logger import logger
 from vllm.model_executor.models import ModelRegistry
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
-logger = init_logger(__name__)
 KERNEL_BLOCK = 128
 FP4_ROW_BYTES = 320
 

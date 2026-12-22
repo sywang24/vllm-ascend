@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lossless planar expert packing for 950DT. No checkpoint format change."""
 
-import os
-
 import torch
 from vllm.triton_utils import tl, triton
 
 # Both kernels must use the same immutable geometry for the lifetime of the worker.
-_TUNED = os.getenv("GLM_HIF4_PLANES_2K") == "1"
-_LANES, _GRID = (2048, 160) if _TUNED else (1024, 64)
+_LANES, _GRID = 2048, 160
 
 
 @triton.jit
@@ -42,7 +39,7 @@ def load_planes(payload, scales, device):
     # Addition of two local exponents can increase E6M2 by eight codes.
     # Explicitly reject unrepresentable inputs. Never truncate or saturate.
     if int(scales[..., 0].max().item()) > 247:
-        raise ValueError("planes requires base E6M2 codes <=247; use u32 to preserve the full range")
+        raise ValueError("GLM HiF4 planar packing requires base E6M2 codes <= 247")
     digits = torch.empty((e, n, k2), dtype=torch.uint8, device=device)
     encoded = torch.empty((e, n, k2 // 2), dtype=torch.uint8, device=device)
     # At TP4 one 96-expert W13 slice holds 192+24 MiB. All dtype views

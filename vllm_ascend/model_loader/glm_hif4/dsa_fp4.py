@@ -46,40 +46,27 @@ def pack_nope_rows(kv):
     return torch.cat((payload, scale.contiguous().view(torch.uint8)), dim=-1)
 
 
-def cache_pages(target, block_size):
-    """Use the packed byte view inside each diagnostic block's existing allocation."""
-    if target.dtype == torch.uint8 and target.shape[-1] == FP4_ROW_BYTES:
-        return target.view(-1, block_size, 1, FP4_ROW_BYTES)
-    # The diagnostic runner still allocates BF16 capacity. The DSL gather
-    # receives contiguous FP4 records with the original stride between pages.
-    if target.dtype != torch.bfloat16 or target.shape[-1] != DIM:
-        raise ValueError(f"Unexpected NoPE cache {target.dtype} {tuple(target.shape)}")
-    storage = target.view(-1, block_size, 1, DIM).view(torch.uint8)
-    return storage.as_strided(
-        (storage.shape[0], block_size, 1, FP4_ROW_BYTES), (storage.stride(0), FP4_ROW_BYTES, FP4_ROW_BYTES, 1)
-    )
+def cache_pages(cache, block_size):
+    """The attention kernel consumes contiguous pages of 320-byte NoPE rows."""
+    if cache.dtype != torch.uint8 or cache.shape[-1] != FP4_ROW_BYTES:
+        raise RuntimeError(f"Expected packed GLM FP4 cache, got {cache.dtype} {tuple(cache.shape)}")
+    pages = cache.view(-1, block_size, 1, FP4_ROW_BYTES)
+    if not pages.is_contiguous():
+        raise RuntimeError(f"GLM FP4 allocation has padded kernel pages {pages.stride()}")
+    return pages
 
 
 class NativeDsaFp4:
-    def __init__(self, counts, compact=False):
-        self.counts = counts
+    def __init__(self):
         self.auxiliary = {}
-        self.compact = compact
 
     def write(self, impl, kv_no_split, cache, slots, metadata):
-        if self.compact and (cache.dtype != torch.uint8 or cache.shape[-1] != FP4_ROW_BYTES):
-            raise RuntimeError(f"Expected packed GLM FP4 cache, got {cache.dtype} {tuple(cache.shape)}")
         packed = pack_nope_rows(impl.kv_a_layernorm(kv_no_split.reshape(-1, DIM)))
         pages = cache_pages(cache, metadata.block_size)
-        if self.compact and not pages.is_contiguous():
-            raise RuntimeError(f"GLM FP4 allocation has padded kernel pages {pages.stride()}")
         slots = slots.reshape(-1)[: packed.shape[0]].contiguous()
         if slots.numel() != packed.shape[0]:
             raise ValueError("NoPE input rows and cache slots differ")
         _scatter_rows[(packed.shape[0],)](packed, slots, pages, pages.shape[1], pages.stride(0), pages.shape[0])
-        self.counts["dsa_mla_cache_rows"] += packed.shape[0]
-        self.counts["dsa_native_fp4_cache_rows"] += packed.shape[0]
-        self.counts["dsa_native_fp4_physical_bytes_per_token"] = pages.stride(0) // pages.shape[1]
         return None, None
 
     def constants(self, device):
@@ -138,5 +125,4 @@ class NativeDsaFp4:
             out=output,
             lse=torch.empty(0, dtype=torch.float32, device=query.device),
         )
-        self.counts["dsa_native_fp4_attention_calls"] += 1
         return output[:, :heads].contiguous()

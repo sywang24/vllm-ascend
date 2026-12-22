@@ -10,7 +10,7 @@ class GlmHiF4ModelLoader(DefaultModelLoader):
     def download_model(self, model_config):
         from .package import resolve_package
 
-        resolve_package(model_config.model, require_artifacts=True)
+        resolve_package(model_config)
 
     def get_all_weights(self, model_config, model):
         from .runtime import iter_weights
